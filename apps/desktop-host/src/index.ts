@@ -3,6 +3,7 @@
 import { delimiter, isAbsolute, join } from 'node:path'
 import { parseArgs } from 'node:util'
 import { randomUUID } from 'node:crypto'
+import { FiberState } from '@deepseek-ai/cordis'
 import type { PluginOperationRunId } from '@deepseek-ai/dsh-plugin-manager/diagnostic'
 import { formatFatalDiagnostic } from './fatal-diagnostic.ts'
 import { loadLayeredEnv, loadProfileDirectory, reportSkippedBundles } from '@deepseek-ai/dsh-app-boot'
@@ -153,8 +154,12 @@ async function main(): Promise<void> {
   if (authentication.signal.aborted) onAuthenticationEnd()
   process.once('disconnect', () => { void stop() })
   const { ctx } = await application
-  const canPublish = (): boolean => stopping === undefined && process.connected && !authentication.signal.aborted
-  if (!canPublish()) return
+  const canPublish = (): boolean => stopping === undefined && process.connected
+    && !authentication.signal.aborted && ctx.fiber.state === FiberState.ACTIVE
+  if (!canPublish()) {
+    await stop()
+    return
+  }
   ctx.effect(() => () => {
     authentication.signal.removeEventListener('abort', onAuthenticationEnd)
     authentication.dispose()
@@ -168,14 +173,20 @@ async function main(): Promise<void> {
     if (process.connected) process.send?.({ type: 'platform-session', session })
   })
   await ctx.plugin(DesktopAuthentication, { readSecret: () => secret }).await()
-  if (!canPublish()) return
+  if (!canPublish()) {
+    await stop()
+    return
+  }
   const admission = ctx.connection.authentication.authenticate({
     headers: { cookie: `dsh-desktop-session=${secret}` },
   })
   if ('rejection' in admission) throw new Error('Desktop authentication provider did not accept its startup credential')
   const url = `${ctx.webServer.protocol}//127.0.0.1:${String(ctx.webServer.port)}/`
   const injections = ctx.webServer.collectIndexInjections(admission.peer)
-  if (!canPublish()) return
+  if (!canPublish()) {
+    await stop()
+    return
+  }
   process.send?.({ type: 'ready', url, injections }, (error) => { if (error !== null) console.error(error) })
 }
 
